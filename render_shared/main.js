@@ -569,6 +569,7 @@ function contractToUnisphereInPlace(x, y, z, out) {
         }
 
         console.time("sort");
+        const sortT0 = performance.now();   // blend-bench：量排序時間
         let maxDepth = -Infinity;
         let minDepth = Infinity;
         let sizeList = new Int32Array(vertexCount);
@@ -599,9 +600,10 @@ function contractToUnisphereInPlace(x, y, z, out) {
             depthIndex[starts0[sizeList[i]]++] = i;
 
         console.timeEnd("sort");
+        const sortMs = performance.now() - sortT0;
 
         lastProj = viewProj;
-        self.postMessage({ depthIndex, viewProj, vertexCount }, [
+        self.postMessage({ depthIndex, viewProj, vertexCount, sortMs }, [
             depthIndex.buffer,
         ]);
     }
@@ -1220,6 +1222,7 @@ uniform mat4 projection, view;
 uniform vec2 focal;
 uniform vec2 viewport;
 uniform vec3 camPos;
+uniform float u_quadScale;   // blend-bench：1.0 = 原本大小；0.5 = 邊長一半；0.0 = 不產生 fragment
 
 in vec2 position;
 in int index;
@@ -1358,8 +1361,8 @@ void main() {
     vec2 vCenter = vec2(pos2d) / pos2d.w;
     gl_Position = vec4(
         vCenter
-        + position.x * majorAxis / viewport
-        + position.y * minorAxis / viewport, 0.0, 1.0);
+        + u_quadScale * position.x * majorAxis / viewport
+        + u_quadScale * position.y * minorAxis / viewport, 0.0, 1.0);
 
 }
 `.trim();
@@ -1571,7 +1574,9 @@ async function main() {
     const u_viewport = gl.getUniformLocation(program, "viewport");
     const u_focal = gl.getUniformLocation(program, "focal");
     const u_view = gl.getUniformLocation(program, "view");
-    const u_camPos = gl.getUniformLocation(program, "camPos"); 
+    const u_camPos = gl.getUniformLocation(program, "camPos");
+    const u_quadScale = gl.getUniformLocation(program, "u_quadScale");
+    gl.uniform1f(u_quadScale, 1.0); 
 
     // positions
     const triangleVertices = new Float32Array([-2, -2, 2, -2, 2, 2, -2, 2]);
@@ -1696,8 +1701,10 @@ async function main() {
             console.log("SH texture updated successfully");
         } else if (e.data.depthIndex) {
             const { depthIndex, viewProj } = e.data;
+            const upT0 = performance.now();
             gl.bindBuffer(gl.ARRAY_BUFFER, indexBuffer);
             gl.bufferData(gl.ARRAY_BUFFER, depthIndex, gl.DYNAMIC_DRAW);
+            if (window.__sortStats) window.__sortStats.push({ sortMs: e.data.sortMs, uploadMs: performance.now() - upT0 });
             vertexCount = e.data.vertexCount;
             hideProgress();
         }
@@ -1974,17 +1981,26 @@ async function main() {
 
     let leftGamepadTrigger, rightGamepadTrigger;
 
-    // ---------------- 量測：混合開／關（blend-bench branch 加的） ----------------
-    // 「混合：開/關」按鈕：切換 gl.BLEND。關掉時畫面會錯（後畫的直接蓋掉前面的），只是為了量時間。
-    // 「開始量測」：相機固定，交替跑三種情況，每種連畫 FRAMES 幀，每幀用 readPixels 等 GPU 真的畫完：
-    //   ON    ：正常混合
-    //   OFF   ：關掉混合（fragment shader 照跑，只差在不做混合）
-    //   EMPTY ：只清畫面、不畫 Gaussian（量固定開銷：clear + 等待 GPU + readPixels）
-    // 混合的比例 ≈ (ON - OFF) / (ON - EMPTY)。三種情況交替跑 ROUNDS 輪，降低過熱、背景程式的影響。
+    // ---------------- 量測：每幀時間拆解（blend-bench branch 加的） ----------------
+    // 「混合：開/關」按鈕：切換 gl.BLEND。關掉時畫面會錯，只是為了量時間。
+    // 「開始量測」：相機固定，交替跑下面幾種情況，每種連畫 BENCH_FRAMES 幀，每幀用 readPixels 等 GPU 畫完：
+    //   ON    ：正常畫（quad 原本大小、有混合）
+    //   OFF   ：關掉混合
+    //   HALF  ：quad 邊長縮成一半（fragment 約剩 1/4，vertex shader 的工作量不變）
+    //   ZERO  ：quad 縮成面積 0（不產生 fragment，只剩 vertex shader 和送三角形的成本）
+    //   EMPTY ：只清畫面、不畫（固定開銷：clear + 等 GPU + readPixels）
+    // 拆解（都扣掉 EMPTY）：
+    //   vertex 階段   ≈ ZERO - EMPTY
+    //   fragment 階段 ≈ ON - ZERO（含混合）
+    //   混合          ≈ ON - OFF
+    //   fragment 是否跟 pixel 數成正比：(HALF - ZERO) / (ON - ZERO)，接近 0.25 代表成正比
+    // 排序在 CPU 的 Worker 上做，跟 GPU 是分開的，所以另外記錄：轉動相機時每次排序花多久、上傳 index 花多久。
     let blendOn = true;
     let benchmarking = false;
     const BENCH_FRAMES = 30;
     const BENCH_ROUNDS = 5;
+    const MODES = ["ON", "OFF", "HALF", "ZERO", "EMPTY"];
+    window.__sortStats = [];
     const benchBlendBtn = document.getElementById("bench-blend");
     const benchRunBtn = document.getElementById("bench-run");
     const benchOut = document.getElementById("bench-out");
@@ -2012,9 +2028,12 @@ async function main() {
     };
     const timeMode = (mode) => {
         setBlend(mode !== "OFF");
+        gl.uniform1f(u_quadScale, mode === "HALF" ? 0.5 : mode === "ZERO" ? 0.0 : 1.0);
         const t0 = performance.now();
         for (let i = 0; i < BENCH_FRAMES; i++) drawOnce(mode !== "EMPTY");
-        return (performance.now() - t0) / BENCH_FRAMES;
+        const ms = (performance.now() - t0) / BENCH_FRAMES;
+        gl.uniform1f(u_quadScale, 1.0);
+        return ms;
     };
     const median = (a) => {
         const s = [...a].sort((x, y) => x - y);
@@ -2026,38 +2045,50 @@ async function main() {
         benchmarking = true;
         carousel = false;
         benchRunBtn.disabled = true;
+        // 排序統計：只取量測前收集到的（使用者轉動相機時觸發的排序）
+        const sorts = window.__sortStats.slice(-50);
         benchOut.innerText = "等排序穩定…";
-        // 相機固定之後，等背景排序跑完幾輪，避免量到排序結果還在更新的那幾幀
         await new Promise((r) => setTimeout(r, 1500));
-        const times = { ON: [], OFF: [], EMPTY: [] };
-        for (const mode of ["EMPTY", "ON", "OFF"]) timeMode(mode);   // 暖機，不記錄
+        const times = Object.fromEntries(MODES.map((m) => [m, []]));
+        for (const mode of MODES) timeMode(mode);   // 暖機，不記錄
         for (let round = 0; round < BENCH_ROUNDS; round++) {
-            for (const mode of ["ON", "OFF", "EMPTY"]) {
+            for (const mode of MODES) {
                 times[mode].push(timeMode(mode));
                 benchOut.innerText = `量測中… 第 ${round + 1}/${BENCH_ROUNDS} 輪`;
-                await new Promise((r) => requestAnimationFrame(r));     // 讓畫面有機會更新
+                await new Promise((r) => requestAnimationFrame(r));
             }
         }
         setBlend(blendOn);
-        const on = median(times.ON), off = median(times.OFF), empty = median(times.EMPTY);
-        const share = (on - off) / (on - empty);
+        const m = Object.fromEntries(MODES.map((k) => [k, median(times[k])]));
+        const busy = m.ON - m.EMPTY;                  // GPU 畫 Gaussian 的總時間
+        const vert = m.ZERO - m.EMPTY;
+        const frag = m.ON - m.ZERO;
+        const blend = m.ON - m.OFF;
+        const halfRatio = (m.HALF - m.ZERO) / (m.ON - m.ZERO);
+        const sortMs = sorts.length ? median(sorts.map((x) => x.sortMs)) : null;
+        const uploadMs = sorts.length ? median(sorts.map((x) => x.uploadMs)) : null;
         const result = {
             ua: navigator.userAgent,
             canvas: `${gl.drawingBufferWidth}x${gl.drawingBufferHeight}`,
             devicePixelRatio: window.devicePixelRatio,
             splats: vertexCount,
             framesPerMode: BENCH_FRAMES, rounds: BENCH_ROUNDS,
-            ms: { ON: times.ON, OFF: times.OFF, EMPTY: times.EMPTY },
-            median_ms: { ON: on, OFF: off, EMPTY: empty },
-            blend_share: share,
+            ms: times, median_ms: m,
+            breakdown_ms: { gpu_busy: busy, vertex: vert, fragment_incl_blend: frag, blend: blend },
+            half_quad_fragment_ratio: halfRatio,
+            sort: { samples: sorts.length, median_sort_ms: sortMs, median_upload_ms: uploadMs },
         };
         console.log("blend-bench", JSON.stringify(result));
+        const pct = (x) => `${((x / busy) * 100).toFixed(0)}%`;
         benchOut.innerText =
             `canvas ${result.canvas}  splats ${vertexCount.toLocaleString()}\n` +
-            `中位數 ms/幀  ON ${on.toFixed(2)}  OFF ${off.toFixed(2)}  EMPTY ${empty.toFixed(2)}\n` +
-            `混合佔比 (ON-OFF)/(ON-EMPTY) = ${(share * 100).toFixed(1)}%\n` +
-            `每輪 ON: ${times.ON.map((x) => x.toFixed(1)).join(" ")}\n` +
-            `每輪 OFF: ${times.OFF.map((x) => x.toFixed(1)).join(" ")}`;
+            `中位數 ms/幀  ON ${m.ON.toFixed(2)}  OFF ${m.OFF.toFixed(2)}  HALF ${m.HALF.toFixed(2)}  ZERO ${m.ZERO.toFixed(2)}  EMPTY ${m.EMPTY.toFixed(2)}\n` +
+            `GPU 畫 Gaussian ${busy.toFixed(2)} ms = vertex ${vert.toFixed(2)} (${pct(vert)}) + fragment ${frag.toFixed(2)} (${pct(frag)})\n` +
+            `  其中混合 ${blend.toFixed(2)} ms (${pct(blend)})\n` +
+            `quad 縮一半後 fragment 剩 ${(halfRatio * 100).toFixed(0)}%（跟 pixel 數成正比的話約 25%）\n` +
+            (sorts.length
+                ? `CPU 排序（最近 ${sorts.length} 次）中位數 ${sortMs.toFixed(1)} ms，上傳 index ${uploadMs.toFixed(2)} ms`
+                : `CPU 排序：還沒有資料（量測前先轉動相機幾下）`);
         benchRunBtn.disabled = false;
         benchmarking = false;
     };
