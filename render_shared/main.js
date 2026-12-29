@@ -1422,6 +1422,11 @@ function ensureViewerDom() {
         <div id="quality">
             <span id="fps"></span>
         </div>
+        <div id="bench-panel" style="position:absolute;top:10px;left:10px;z-index:1000;background:rgba(0,0,0,0.7);color:#fff;font:12px monospace;padding:8px;border-radius:6px;max-width:92vw;">
+            <button id="bench-blend">混合：開</button>
+            <button id="bench-run">開始量測</button>
+            <pre id="bench-out" style="margin:6px 0 0;white-space:pre-wrap;"></pre>
+        </div>
         <div id="caminfo">
             <span id="camid"></span>
         </div>
@@ -1969,7 +1974,101 @@ async function main() {
 
     let leftGamepadTrigger, rightGamepadTrigger;
 
+    // ---------------- 量測：混合開／關（blend-bench branch 加的） ----------------
+    // 「混合：開/關」按鈕：切換 gl.BLEND。關掉時畫面會錯（後畫的直接蓋掉前面的），只是為了量時間。
+    // 「開始量測」：相機固定，交替跑三種情況，每種連畫 FRAMES 幀，每幀用 readPixels 等 GPU 真的畫完：
+    //   ON    ：正常混合
+    //   OFF   ：關掉混合（fragment shader 照跑，只差在不做混合）
+    //   EMPTY ：只清畫面、不畫 Gaussian（量固定開銷：clear + 等待 GPU + readPixels）
+    // 混合的比例 ≈ (ON - OFF) / (ON - EMPTY)。三種情況交替跑 ROUNDS 輪，降低過熱、背景程式的影響。
+    let blendOn = true;
+    let benchmarking = false;
+    const BENCH_FRAMES = 30;
+    const BENCH_ROUNDS = 5;
+    const benchBlendBtn = document.getElementById("bench-blend");
+    const benchRunBtn = document.getElementById("bench-run");
+    const benchOut = document.getElementById("bench-out");
+    const setBlend = (on) => {
+        if (on) gl.enable(gl.BLEND);
+        else gl.disable(gl.BLEND);
+    };
+    benchBlendBtn.onclick = () => {
+        blendOn = !blendOn;
+        setBlend(blendOn);
+        benchBlendBtn.innerText = blendOn ? "混合：開" : "混合：關";
+    };
+    const pixel = new Uint8Array(4);
+    const drawOnce = (withSplats) => {
+        gl.clear(gl.COLOR_BUFFER_BIT);
+        if (withSplats) {
+            gl.activeTexture(gl.TEXTURE0);
+            gl.bindTexture(gl.TEXTURE_2D, mainTexture);
+            gl.activeTexture(gl.TEXTURE1);
+            gl.bindTexture(gl.TEXTURE_2D, shTexture);
+            gl.drawArraysInstanced(gl.TRIANGLE_FAN, 0, 4, vertexCount);
+        }
+        // readPixels 會等 GPU 把前面的指令都做完（gl.finish 在部分瀏覽器不保證真的等待）
+        gl.readPixels(0, 0, 1, 1, gl.RGBA, gl.UNSIGNED_BYTE, pixel);
+    };
+    const timeMode = (mode) => {
+        setBlend(mode !== "OFF");
+        const t0 = performance.now();
+        for (let i = 0; i < BENCH_FRAMES; i++) drawOnce(mode !== "EMPTY");
+        return (performance.now() - t0) / BENCH_FRAMES;
+    };
+    const median = (a) => {
+        const s = [...a].sort((x, y) => x - y);
+        const m = s.length >> 1;
+        return s.length % 2 ? s[m] : (s[m - 1] + s[m]) / 2;
+    };
+    benchRunBtn.onclick = async () => {
+        if (benchmarking || vertexCount === 0) return;
+        benchmarking = true;
+        carousel = false;
+        benchRunBtn.disabled = true;
+        benchOut.innerText = "等排序穩定…";
+        // 相機固定之後，等背景排序跑完幾輪，避免量到排序結果還在更新的那幾幀
+        await new Promise((r) => setTimeout(r, 1500));
+        const times = { ON: [], OFF: [], EMPTY: [] };
+        for (const mode of ["EMPTY", "ON", "OFF"]) timeMode(mode);   // 暖機，不記錄
+        for (let round = 0; round < BENCH_ROUNDS; round++) {
+            for (const mode of ["ON", "OFF", "EMPTY"]) {
+                times[mode].push(timeMode(mode));
+                benchOut.innerText = `量測中… 第 ${round + 1}/${BENCH_ROUNDS} 輪`;
+                await new Promise((r) => requestAnimationFrame(r));     // 讓畫面有機會更新
+            }
+        }
+        setBlend(blendOn);
+        const on = median(times.ON), off = median(times.OFF), empty = median(times.EMPTY);
+        const share = (on - off) / (on - empty);
+        const result = {
+            ua: navigator.userAgent,
+            canvas: `${gl.drawingBufferWidth}x${gl.drawingBufferHeight}`,
+            devicePixelRatio: window.devicePixelRatio,
+            splats: vertexCount,
+            framesPerMode: BENCH_FRAMES, rounds: BENCH_ROUNDS,
+            ms: { ON: times.ON, OFF: times.OFF, EMPTY: times.EMPTY },
+            median_ms: { ON: on, OFF: off, EMPTY: empty },
+            blend_share: share,
+        };
+        console.log("blend-bench", JSON.stringify(result));
+        benchOut.innerText =
+            `canvas ${result.canvas}  splats ${vertexCount.toLocaleString()}\n` +
+            `中位數 ms/幀  ON ${on.toFixed(2)}  OFF ${off.toFixed(2)}  EMPTY ${empty.toFixed(2)}\n` +
+            `混合佔比 (ON-OFF)/(ON-EMPTY) = ${(share * 100).toFixed(1)}%\n` +
+            `每輪 ON: ${times.ON.map((x) => x.toFixed(1)).join(" ")}\n` +
+            `每輪 OFF: ${times.OFF.map((x) => x.toFixed(1)).join(" ")}`;
+        benchRunBtn.disabled = false;
+        benchmarking = false;
+    };
+    // ---------------- 量測程式碼到這裡結束 ----------------
+
     const frame = (now) => {
+        if (benchmarking) {
+            // 量測期間暫停正常的繪製，避免互相干擾
+            requestAnimationFrame(frame);
+            return;
+        }
         let inv = invert4(viewMatrix);
         let shiftKey =
             activeKeys.includes("Shift") ||
